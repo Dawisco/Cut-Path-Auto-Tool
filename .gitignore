@@ -1,0 +1,17 @@
+# Local virtual environment & Python caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# Local shop defaults (config.example.json is tracked instead)
+config.json
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+*.log
+.vscode/
+.idea/

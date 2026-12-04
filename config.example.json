@@ -1,0 +1,70 @@
+{
+  "output_prefix": "",
+  "output_suffix": "",
+  "default_output_subfolder": "Edited",
+  "include_subfolders": false,
+  "bleed_inches": 0.25,
+  "remove_crop_marks": true,
+  "trim_marks": {
+    "enabled": false,
+    "layer_name": "Marks",
+    "offset_inches": 0.25,
+    "length_inches": 0.25,
+    "weight_pt": 0.25
+  },
+  "strip_illustrator_pieceinfo": true,
+  "dieline_guardrail": true,
+  "dieline_keywords": [
+    "die",
+    "dieline",
+    "cut",
+    "cutcontour",
+    "kisscut",
+    "thru-cut",
+    "thrucut",
+    "crease",
+    "fold",
+    "score",
+    "perf",
+    "knife",
+    "router"
+  ],
+  "fallback_cut": {
+    "enabled": false,
+    "mode": "inset_bleed",
+    "width_inches": 0.0,
+    "height_inches": 0.0,
+    "auto_match_orientation": true,
+    "anchor": "center"
+  },
+  "cut_path": {
+    "enabled": true,
+    "layer_name": "Cut",
+    "artwork_layer_name": "Artwork",
+    "spot_name": "CutContour",
+    "cmyk": [
+      100.0,
+      0.0,
+      0.0,
+      0.0
+    ],
+    "stroke_pt": 2.0,
+    "overprint": true
+  },
+  "rich_black": {
+    "enabled": true,
+    "spot_name": "Rich Black",
+    "cmyk": [
+      60.0,
+      40.0,
+      40.0,
+      100.0
+    ],
+    "convert_k_tones": true,
+    "min_tone_percent": 1.0,
+    "near_black_max_luminance": 0.14,
+    "near_black_cmyk_max_chroma": 0.25,
+    "near_black_rgb_max_channel": 0.15,
+    "near_black_rgb_max_chroma": 0.08
+  }
+}

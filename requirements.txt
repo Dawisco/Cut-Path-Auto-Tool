@@ -1,0 +1,2 @@
+pikepdf
+PySide6-Essentials
