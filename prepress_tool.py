@@ -785,6 +785,18 @@ def detect_and_strip_crop_marks(cmds, resources, mediabox):
 # Dieline Safety Net & Matching Spot-Rectangle Standardization
 # ---------------------------------------------------------------------------
 
+DEFAULT_SIZE_TOLERANCE_IN = 0.03125
+
+SCALE_HINT_RATIOS = (
+    (0.5, "50% / 1:2"),
+    (0.25, "25% / 1:4"),
+    (0.2, "20% / 1:5"),
+    (0.1, "10% / 1:10"),
+    (0.125, "12.5% / 1:8"),
+    (2.0, "200% / 2:1"),
+)
+
+
 def rect_matches(r1, r2, tol=1.5):
     return all(abs(a - b) <= tol for a, b in zip(r1, r2))
 
@@ -797,6 +809,67 @@ def dims_match(rect, w_pt, h_pt, auto_orient=True, tol=1.5):
     if auto_orient and abs(rw - h_pt) <= tol and abs(rh - w_pt) <= tol:
         return True
     return False
+
+
+def format_size_in(w_in, h_in):
+    return f'{w_in:.2f}" x {h_in:.2f}"'
+
+
+def check_expected_size(w_in, h_in, expected_cfg, bleed_in=0.25):
+    """
+    Validates resolved finished trim dimensions (w_in x h_in) against configured
+    expected sizes using tolerance (default 1/32" = 0.03125").
+    Returns (matched: bool, reason: str, hint: str).
+    """
+    sizes = (expected_cfg or {}).get("sizes") or []
+    if not sizes:
+        return True, "", ""
+
+    allow_rotated = bool(expected_cfg.get("allow_rotated", True))
+    tol = float(expected_cfg.get("tolerance_inches", DEFAULT_SIZE_TOLERANCE_IN))
+
+    for ew, eh in sizes:
+        if abs(w_in - ew) <= tol and abs(h_in - eh) <= tol:
+            return True, "", ""
+        if allow_rotated and abs(w_in - eh) <= tol and abs(h_in - ew) <= tol:
+            return True, "", ""
+
+    hint = ""
+    candidates = []
+    for ew, eh in sizes:
+        candidates.append((ew, eh))
+        if allow_rotated and abs(ew - eh) > 1e-6:
+            candidates.append((eh, ew))
+
+    # 1. Exact common scale ratio hint (e.g., 10% / 1:10, 50% / 1:2)
+    for ew, eh in candidates:
+        for ratio, label in SCALE_HINT_RATIOS:
+            if abs(w_in - ew * ratio) <= tol and abs(h_in - eh * ratio) <= tol:
+                hint = f'exact {label} scale of {ew:g}" x {eh:g}"'
+                break
+        if hint:
+            break
+
+    # 2. Bleed accidentally baked into trim size (+2*bleed on both W & H)
+    if not hint and bleed_in > 0:
+        for ew, eh in candidates:
+            if abs((w_in - ew) - 2.0 * bleed_in) <= tol and abs((h_in - eh) - 2.0 * bleed_in) <= tol:
+                hint = f'looks like {bleed_in:g}" bleed included in trim (+{2.0 * bleed_in:g}" W/H)'
+                break
+
+    # 3. 90-degree rotated match when Allow rotated is OFF
+    if not hint and not allow_rotated:
+        for ew, eh in sizes:
+            if abs(w_in - eh) <= tol and abs(h_in - ew) <= tol:
+                hint = f'rotated 90° relative to {ew:g}" x {eh:g}" (Allow rotated is OFF)'
+                break
+
+    exp_str = ", ".join(f'{ew:g}" x {eh:g}"' for ew, eh in sizes)
+    reason = (
+        f'Size mismatch: found {format_size_in(w_in, h_in)} '
+        f'(expected {exp_str}' + (f' — {hint}' if hint else '') + ')'
+    )
+    return False, reason, hint
 
 
 def scan_dieline_indicators(pdf, page, keywords, rb_spot_name):
@@ -1433,6 +1506,9 @@ def process_single_page_job(job):
         "status": "OK",
         "reason": "",
         "trim_source": "",
+        "trim_size_in": None,
+        "size_mismatch": False,
+        "size_hint": "",
         "crop_marks_removed": 0,
         "color_stats": {},
         "out_path": out_path,
@@ -1691,6 +1767,22 @@ def process_single_page_job(job):
             tx0, ty0, tx1, ty1 = candidate_trim
             tw = tx1 - tx0
             th = ty1 - ty0
+            w_in = tw / 72.0
+            h_in = th / 72.0
+            result["trim_size_in"] = (round(w_in, 4), round(h_in, 4))
+
+            exp_cfg = cfg.get("expected_sizes") or {}
+            matched, mismatch_reason, mismatch_hint = check_expected_size(
+                w_in, h_in, exp_cfg, bleed_in=float(cfg.get("bleed_inches", 0.25))
+            )
+            if not matched:
+                result["status"] = "SKIPPED"
+                result["size_mismatch"] = True
+                result["size_hint"] = mismatch_hint
+                result["reason"] = mismatch_reason
+                return result
+            if job.get("size_check_only"):
+                return result
 
             marks_cfg = cfg.get("trim_marks", {})
             marks_enabled = bool(marks_cfg.get("enabled", False))
@@ -1945,6 +2037,9 @@ def build_batch_jobs(scanned_items, out_dir, cfg, multipage_modes, dry_run=False
                 "status": "ERROR",
                 "reason": f"Could not open PDF: {item['scan_error']}",
                 "trim_source": "",
+                "trim_size_in": None,
+                "size_mismatch": False,
+                "size_hint": "",
                 "crop_marks_removed": 0,
                 "color_stats": {},
                 "out_path": "",
@@ -1960,6 +2055,9 @@ def build_batch_jobs(scanned_items, out_dir, cfg, multipage_modes, dry_run=False
                 "status": "SKIPPED",
                 "reason": "Text Replace rules emptied the filename — skipped",
                 "trim_source": "",
+                "trim_size_in": None,
+                "size_mismatch": False,
+                "size_hint": "",
                 "crop_marks_removed": 0,
                 "color_stats": {},
                 "out_path": "",
@@ -1978,6 +2076,9 @@ def build_batch_jobs(scanned_items, out_dir, cfg, multipage_modes, dry_run=False
                     "status": "SKIPPED",
                     "reason": f"Multi-page PDF ({num_pages} pages) set to Skip",
                     "trim_source": "",
+                    "trim_size_in": None,
+                    "size_mismatch": False,
+                    "size_hint": "",
                     "crop_marks_removed": 0,
                     "color_stats": {},
                     "out_path": "",
@@ -2007,6 +2108,9 @@ def build_batch_jobs(scanned_items, out_dir, cfg, multipage_modes, dry_run=False
                     "status": "SKIPPED",
                     "reason": "Output path matches input file; add Prefix/Suffix or choose a different Output Folder",
                     "trim_source": "",
+                    "trim_size_in": None,
+                    "size_mismatch": False,
+                    "size_hint": "",
                     "crop_marks_removed": 0,
                     "color_stats": {},
                     "out_path": out_path,
@@ -2022,6 +2126,9 @@ def build_batch_jobs(scanned_items, out_dir, cfg, multipage_modes, dry_run=False
                     "status": "SKIPPED",
                     "reason": f"Output filename collision with '{seen_out_paths[norm_out]}' — adjust Replace/Prefix/Suffix",
                     "trim_source": "",
+                    "trim_size_in": None,
+                    "size_mismatch": False,
+                    "size_hint": "",
                     "crop_marks_removed": 0,
                     "color_stats": {},
                     "out_path": out_path,
@@ -2040,6 +2147,97 @@ def build_batch_jobs(scanned_items, out_dir, cfg, multipage_modes, dry_run=False
             })
 
     return jobs, pre_skipped
+
+
+def group_jobs_by_source(jobs):
+    """Groups page jobs by source input PDF while preserving original batch order."""
+    grouped = {}
+    for job in jobs:
+        key = os.path.normcase(os.path.abspath(job["in_path"]))
+        grouped.setdefault(key, []).append(job)
+    return list(grouped.values())
+
+
+def process_source_file_jobs(page_jobs):
+    """
+    Processes all planned pages from one source PDF.
+    When Expected Size verification is active on a multi-page PDF, verifies every
+    page's finished size first; if any page mismatches, drops the entire file (no
+    output files written) and returns one file-level SKIPPED mismatch result.
+    """
+    if not page_jobs:
+        return []
+    if len(page_jobs) == 1:
+        return [process_single_page_job(page_jobs[0])]
+
+    cfg = page_jobs[0]["cfg"]
+    exp_cfg = cfg.get("expected_sizes") or {}
+    exp_sizes = exp_cfg.get("sizes") or []
+
+    if exp_sizes:
+        pre_results = []
+        for j in page_jobs:
+            check_job = dict(j, size_check_only=True, dry_run=True)
+            pre_results.append(process_single_page_job(check_job))
+
+        mismatches = [r for r in pre_results if r.get("size_mismatch")]
+        if mismatches:
+            source_rel = page_jobs[0].get("source_rel") or os.path.basename(page_jobs[0]["in_path"])
+            exp_str = ", ".join(f'{ew:g}" x {eh:g}"' for ew, eh in exp_sizes)
+            page_parts = []
+            for m in mismatches:
+                ts = m.get("trim_size_in")
+                sz_str = format_size_in(ts[0], ts[1]) if ts else "unknown"
+                hint_s = f" — {m['size_hint']}" if m.get("size_hint") else ""
+                page_parts.append(f"p.{m['page']} found {sz_str}{hint_s}")
+
+            hints_unique = []
+            for m in mismatches:
+                h = m.get("size_hint", "")
+                if h and h not in hints_unique:
+                    hints_unique.append(h)
+
+            return [{
+                "file": source_rel,
+                "source_file": source_rel,
+                "page": 0,
+                "status": "SKIPPED",
+                "reason": (
+                    f"Size mismatch in multi-page PDF ({len(page_jobs)} pages — entire file skipped): "
+                    + "; ".join(page_parts)
+                    + f" (expected {exp_str})"
+                ),
+                "trim_source": "",
+                "trim_size_in": mismatches[0].get("trim_size_in"),
+                "detected_sizes_in": [r["trim_size_in"] for r in pre_results if r.get("trim_size_in")],
+                "mismatched_pages": [
+                    (m["page"], m.get("trim_size_in"), m.get("size_hint", ""))
+                    for m in mismatches
+                ],
+                "size_mismatch": True,
+                "size_hint": "; ".join(hints_unique),
+                "crop_marks_removed": 0,
+                "color_stats": {},
+                "out_path": "",
+            }]
+
+    return [process_single_page_job(j) for j in page_jobs]
+
+
+def summarize_detected_sizes(results):
+    """Returns sorted list of (count, w_2dp, h_2dp) across all resolved finished sizes."""
+    counts = {}
+    for r in results:
+        sizes = r.get("detected_sizes_in")
+        if sizes is None:
+            ts = r.get("trim_size_in")
+            sizes = [ts] if ts is not None else []
+        for ts in sizes:
+            if ts is None:
+                continue
+            key = (round(ts[0], 2), round(ts[1], 2))
+            counts[key] = counts.get(key, 0) + 1
+    return sorted(((cnt, w, h) for (w, h), cnt in counts.items()), key=lambda x: (-x[0], x[1], x[2]))
 
 
 def write_batch_reports(results, out_dir, cfg, elapsed, dry_run=False):
@@ -2061,6 +2259,18 @@ def write_batch_reports(results, out_dir, cfg, elapsed, dry_run=False):
         else "Trim Marks:      OFF"
     )
 
+    exp_cfg = cfg.get("expected_sizes") or {}
+    exp_sizes = exp_cfg.get("sizes") or []
+    if exp_sizes:
+        exp_str = ", ".join(f'{ew:g}" x {eh:g}"' for ew, eh in exp_sizes)
+        rot_str = "ON" if exp_cfg.get("allow_rotated", True) else "OFF"
+        tol_val = float(exp_cfg.get("tolerance_inches", DEFAULT_SIZE_TOLERANCE_IN))
+        exp_line = f'Expected Size:   {exp_str} (Allow rotated: {rot_str}, Tol: +/-{tol_val:g}")'
+    else:
+        exp_line = "Expected Size:   OFF (not checked)"
+
+    size_summary = summarize_detected_sizes(results)
+
     now_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     lines = [
         f"Cut Path & Rich Black Batch Report - {now_str}",
@@ -2069,14 +2279,22 @@ def write_batch_reports(results, out_dir, cfg, elapsed, dry_run=False):
         f"Cut Path Spot:   {cfg['cut_path']['spot_name']} CMYK {cfg['cut_path']['cmyk']} ({cfg['cut_path']['stroke_pt']}pt, Layer '{cfg['cut_path']['layer_name']}')",
         marks_line,
         f"Bleed:           {cfg['bleed_inches']}\" all sides",
+        exp_line,
         f"Total Outputs/Pages: {len(results)} | Created: {ok_count} (Flagged: {flagged_output_count}) | Skipped/Error: {skipped_count} | Time: {elapsed:.1f}s",
-        "=" * 76,
     ]
+    if size_summary:
+        lines.append("Sizes Found:")
+        for cnt, w_2dp, h_2dp in size_summary:
+            lines.append(f'  - {cnt} @ {w_2dp:.2f}" x {h_2dp:.2f}"')
+    lines.append("=" * 76)
 
     for r in results:
         lines.append(f"\n[{r['status']}] {r['file']}  (source: {r['source_file']}, p.{r['page']})")
+        sz = r.get("trim_size_in")
+        sz_txt = format_size_in(sz[0], sz[1]) if sz else ""
         if r["status"] in ("OK", "FLAGGED"):
-            lines.append(f"  Trim Source: {r['trim_source']}  |  Marks removed: {r['crop_marks_removed']}")
+            sz_part = f"  |  Detected Size: {sz_txt}" if sz_txt else ""
+            lines.append(f"  Trim Source: {r['trim_source']}{sz_part}  |  Marks removed: {r['crop_marks_removed']}")
             if r["reason"]:
                 lines.append(f"  Flag Note: {r['reason']}")
             if r["color_stats"]:
@@ -2086,6 +2304,8 @@ def write_batch_reports(results, out_dir, cfg, elapsed, dry_run=False):
             else:
                 lines.append("  Color conversions: none needed")
         else:
+            if sz_txt:
+                lines.append(f"  Detected Size: {sz_txt}")
             lines.append(f"  Reason: {r['reason']}")
 
     with open(report_path, "w", encoding="utf-8") as f:
@@ -2094,7 +2314,12 @@ def write_batch_reports(results, out_dir, cfg, elapsed, dry_run=False):
     if review_items:
         rev_lines = [f"Files Requiring Review - {now_str}", "=" * 70]
         for r in review_items:
-            tag = "FLAGGED - OUTPUT CREATED" if r["status"] == "FLAGGED" else r["status"]
+            if r.get("size_mismatch"):
+                tag = "SIZE MISMATCH - SKIPPED"
+            elif r["status"] == "FLAGGED":
+                tag = "FLAGGED - OUTPUT CREATED"
+            else:
+                tag = r["status"]
             rev_lines.append(f"{r['file']}  --  [{tag}] {r['reason']}")
         with open(review_path, "w", encoding="utf-8") as f:
             f.write("\n".join(rev_lines) + "\n")

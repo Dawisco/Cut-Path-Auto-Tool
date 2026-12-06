@@ -186,6 +186,98 @@ class MultiPageDialog(QDialog):
         return {path: combo.currentData() for path, combo in self.combos.items()}
 
 
+class SizeMismatchDialog(QDialog):
+    def __init__(self, mismatches, expected_cfg, review_path=None, dry_run=False, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Size Mismatch Alert")
+        self.resize(740, 380)
+        self.review_path = review_path
+
+        sizes = (expected_cfg or {}).get("sizes") or []
+        allow_rot = bool((expected_cfg or {}).get("allow_rotated", True))
+        tol_val = float((expected_cfg or {}).get("tolerance_inches", engine.DEFAULT_SIZE_TOLERANCE_IN))
+        exp_str = ", ".join(f'{ew:g}" x {eh:g}"' for ew, eh in sizes)
+        rot_str = "ON" if allow_rot else "OFF"
+        action_txt = "flagged during scan" if dry_run else "skipped and logged to needs_review.txt"
+
+        layout = QVBoxLayout(self)
+        header = QLabel(
+            f"<b>{len(mismatches)} file(s) did not match the expected finished size</b> "
+            f"and were {action_txt}.<br>"
+            f"Expected: <b>{exp_str}</b> &nbsp;|&nbsp; Allow rotated: <b>{rot_str}</b> "
+            f"&nbsp;|&nbsp; Tolerance: <b>±1/32\" (±{tol_val:g}\")</b>"
+        )
+        header.setWordWrap(True)
+        layout.addWidget(header)
+
+        table = QTableWidget(len(mismatches), 3)
+        table.setHorizontalHeaderLabels(["File", "Detected Size", "Details / Hint"])
+        table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeToContents)
+        table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeToContents)
+        table.horizontalHeader().setSectionResizeMode(2, QHeaderView.Stretch)
+        table.verticalHeader().setVisible(False)
+        table.setSelectionMode(QTableWidget.NoSelection)
+
+        self.copy_rows = []
+        for row, r in enumerate(mismatches):
+            file_txt = r.get("file") or r.get("source_file") or ""
+            mp = r.get("mismatched_pages")
+            if mp:
+                det_txt = ", ".join(
+                    f"p.{p}: {engine.format_size_in(sz[0], sz[1])}" if sz else f"p.{p}: unknown"
+                    for p, sz, _ in mp
+                )
+            elif r.get("trim_size_in"):
+                ts = r["trim_size_in"]
+                det_txt = engine.format_size_in(ts[0], ts[1])
+            else:
+                det_txt = "Unknown"
+
+            hint_txt = r.get("size_hint") or r.get("reason") or ""
+            self.copy_rows.append((file_txt, det_txt, hint_txt))
+
+            for col, val in enumerate((file_txt, det_txt, hint_txt)):
+                item = QTableWidgetItem(val)
+                item.setFlags(item.flags() & ~Qt.ItemIsEditable)
+                item.setToolTip(val)
+                table.setItem(row, col, item)
+
+        layout.addWidget(table)
+
+        btn_row = QHBoxLayout()
+        self.copy_btn = QPushButton("Copy List")
+        self.copy_btn.setToolTip("Copy mismatched filenames and sizes for email / CSR follow-up")
+        self.copy_btn.clicked.connect(
+            lambda: self._copy_list(exp_str, rot_str, tol_val)
+        )
+        btn_row.addWidget(self.copy_btn)
+
+        if review_path and os.path.isfile(review_path):
+            rev_btn = QPushButton("Open needs_review.txt")
+            rev_btn.clicked.connect(lambda: open_in_file_manager(self.review_path))
+            btn_row.addWidget(rev_btn)
+
+        btn_row.addStretch()
+        ok_btn = QPushButton("OK")
+        ok_btn.setDefault(True)
+        ok_btn.setMinimumWidth(90)
+        ok_btn.clicked.connect(self.accept)
+        btn_row.addWidget(ok_btn)
+        layout.addLayout(btn_row)
+
+    def _copy_list(self, exp_str, rot_str, tol_val):
+        lines = [
+            f'Size Mismatch List (Expected: {exp_str} | Allow rotated: {rot_str} | Tol: +/-{tol_val:g}")',
+            "-" * 64,
+        ]
+        for file_txt, det_txt, hint_txt in self.copy_rows:
+            note = f" [{hint_txt}]" if hint_txt else ""
+            lines.append(f"- {file_txt}: found {det_txt}{note}")
+        QApplication.clipboard().setText("\n".join(lines))
+        self.copy_btn.setText("Copied!")
+        QTimer.singleShot(1500, lambda: self.copy_btn.setText("Copy List"))
+
+
 # ---------------------------------------------------------------------------
 # Background Batch Worker Thread
 # ---------------------------------------------------------------------------
@@ -195,6 +287,7 @@ class BatchWorker(QThread):
     progress_step = Signal(int)
     log_line = Signal(str)
     finished_summary = Signal(str)
+    finished_payload = Signal(dict)
 
     def __init__(self, jobs, pre_skipped, out_dir, cfg, dry_run):
         super().__init__()
@@ -217,23 +310,53 @@ class BatchWorker(QThread):
             for ps in self.pre_skipped:
                 self.log_line.emit(f"[PRE-CHECK] {ps['status']:7s} | {ps['file']} | {ps['reason']}")
 
+            exp_cfg = self.cfg.get("expected_sizes") or {}
+            exp_active = bool(exp_cfg.get("sizes"))
             workers = max(1, min(8, os.cpu_count() or 4))
-            if workers > 1 and total > 1:
-                with ProcessPoolExecutor(max_workers=min(workers, total)) as ex:
-                    futs = [ex.submit(engine.process_single_page_job, job) for job in self.jobs]
-                    for i, fut in enumerate(as_completed(futs), 1):
-                        res = fut.result()
+
+            if exp_active:
+                groups = engine.group_jobs_by_source(self.jobs)
+                done_pages = 0
+                if workers > 1 and len(groups) > 1:
+                    with ProcessPoolExecutor(max_workers=min(workers, len(groups))) as ex:
+                        futs = {
+                            ex.submit(engine.process_source_file_jobs, grp): len(grp)
+                            for grp in groups
+                        }
+                        for fut in as_completed(futs):
+                            grp_results = fut.result()
+                            done_pages += futs[fut]
+                            self.progress_step.emit(done_pages)
+                            for res in grp_results:
+                                results.append(res)
+                                info = res["reason"] if res["reason"] else res["trim_source"]
+                                self.log_line.emit(f"[{done_pages}/{total}] {res['status']:7s} | {res['file']} | {info}")
+                else:
+                    for grp in groups:
+                        grp_results = engine.process_source_file_jobs(grp)
+                        done_pages += len(grp)
+                        self.progress_step.emit(done_pages)
+                        for res in grp_results:
+                            results.append(res)
+                            info = res["reason"] if res["reason"] else res["trim_source"]
+                            self.log_line.emit(f"[{done_pages}/{total}] {res['status']:7s} | {res['file']} | {info}")
+            else:
+                if workers > 1 and total > 1:
+                    with ProcessPoolExecutor(max_workers=min(workers, total)) as ex:
+                        futs = [ex.submit(engine.process_single_page_job, job) for job in self.jobs]
+                        for i, fut in enumerate(as_completed(futs), 1):
+                            res = fut.result()
+                            results.append(res)
+                            info = res["reason"] if res["reason"] else res["trim_source"]
+                            self.progress_step.emit(i)
+                            self.log_line.emit(f"[{i}/{total}] {res['status']:7s} | {res['file']} | {info}")
+                else:
+                    for i, job in enumerate(self.jobs, 1):
+                        res = engine.process_single_page_job(job)
                         results.append(res)
                         info = res["reason"] if res["reason"] else res["trim_source"]
                         self.progress_step.emit(i)
                         self.log_line.emit(f"[{i}/{total}] {res['status']:7s} | {res['file']} | {info}")
-            else:
-                for i, job in enumerate(self.jobs, 1):
-                    res = engine.process_single_page_job(job)
-                    results.append(res)
-                    info = res["reason"] if res["reason"] else res["trim_source"]
-                    self.progress_step.emit(i)
-                    self.log_line.emit(f"[{i}/{total}] {res['status']:7s} | {res['file']} | {info}")
 
             results.sort(key=lambda r: r["file"])
             elapsed = time.time() - t0
@@ -244,11 +367,26 @@ class BatchWorker(QThread):
             created = sum(1 for r in results if r["status"] in ("OK", "FLAGGED"))
             flagged_out = sum(1 for r in results if r["status"] == "FLAGGED")
             skipped = sum(1 for r in results if r["status"] in ("SKIPPED", "ERROR"))
+            size_mismatches = [r for r in results if r.get("size_mismatch")]
+
+            size_summary = engine.summarize_detected_sizes(results)
+            if size_summary:
+                self.log_line.emit("")
+                self.log_line.emit("Sizes Found:")
+                for cnt, w_2dp, h_2dp in size_summary:
+                    self.log_line.emit(f'  - {cnt} @ {w_2dp:.2f}" x {h_2dp:.2f}"')
+
+            if size_mismatches:
+                self.log_line.emit("")
+                self.log_line.emit(f"SIZE MISMATCHES ({len(size_mismatches)}):")
+                for r in size_mismatches:
+                    self.log_line.emit(f"  * {r['file']} | {r['reason']}")
 
             summary = (
                 f"Done in {elapsed:.1f}s: {created} created"
                 + (f" ({flagged_out} flagged)" if flagged_out else "")
-                + f", {skipped} skipped/error."
+                + f", {skipped} skipped/error"
+                + (f" ({len(size_mismatches)} size mismatch)." if size_mismatches else ".")
             )
             self.log_line.emit("")
             self.log_line.emit(summary)
@@ -256,9 +394,17 @@ class BatchWorker(QThread):
             if review_path:
                 self.log_line.emit(f"Needs Review: {review_path}")
             self.finished_summary.emit(summary)
+            self.finished_payload.emit({
+                "summary": summary,
+                "size_mismatches": size_mismatches,
+                "expected_sizes": exp_cfg,
+                "review_path": review_path,
+                "dry_run": self.dry_run,
+            })
         except Exception as e:
             self.log_line.emit(f"\nERROR: {e}")
             self.finished_summary.emit(f"Error: {e}")
+            self.finished_payload.emit({"summary": f"Error: {e}", "size_mismatches": []})
 
 
 # ---------------------------------------------------------------------------
@@ -275,10 +421,11 @@ class PrepressWindow(QMainWindow):
         self.worker = None
         self.sample_filename = None
         self.replace_rows = []
+        self.expected_size_rows = []
 
         self.setStyleSheet("""
             QGroupBox {
-                border: 1px solid palette(mid);
+                border: 1px solid #808080;
                 border-radius: 5px;
                 margin-top: 6px;
                 padding-top: 6px;
@@ -289,7 +436,7 @@ class PrepressWindow(QMainWindow):
                 subcontrol-position: top left;
                 left: 10px;
                 padding: 0 6px;
-                color: #2b6cb0;
+                color: #58a6ff;
                 font-weight: 700;
                 font-size: 10pt;
             }
@@ -374,14 +521,14 @@ class PrepressWindow(QMainWindow):
         fn_layout.addWidget(self.subfolders_chk, 2, 0, 1, 4)
 
         name_row = QHBoxLayout()
-        name_row.addWidget(QLabel("Prefix:"))
+        name_row.addWidget(QLabel("Add Prefix:"))
         self.prefix_edit = QLineEdit(self.cfg.get("output_prefix", ""))
         self.prefix_edit.setFixedWidth(120)
         self.prefix_edit.textChanged.connect(self._update_name_preview)
         name_row.addWidget(self.prefix_edit)
 
         name_row.addSpacing(14)
-        name_row.addWidget(QLabel("Suffix:"))
+        name_row.addWidget(QLabel("Add Suffix:"))
         self.suffix_edit = QLineEdit(self.cfg.get("output_suffix", ""))
         self.suffix_edit.setFixedWidth(120)
         self.suffix_edit.textChanged.connect(self._update_name_preview)
@@ -453,6 +600,12 @@ class PrepressWindow(QMainWindow):
         self.add_marks_chk.toggled.connect(self._toggle_marks_fields)
         self._toggle_marks_fields(self.add_marks_chk.isChecked())
         pm_layout.addLayout(marks_row)
+
+        self.expected_size_rows_layout = QVBoxLayout()
+        self.expected_size_rows_layout.setSpacing(4)
+        self.expected_size_rows_layout.setContentsMargins(0, 2, 0, 0)
+        self._add_expected_size_row(is_first=True)
+        pm_layout.addLayout(self.expected_size_rows_layout)
         main.addWidget(pm_group)
 
         # --- 3. Fallback Cut Path (Artboard-Only Files) ---
@@ -536,9 +689,9 @@ class PrepressWindow(QMainWindow):
         self._toggle_fb_mode_fields()
         main.addWidget(self.fb_group)
 
-        # --- 4. Cut Path Layer ---
+        # --- 4. Added Cut Path Specs ---
         cut_cfg = self.cfg.get("cut_path", {})
-        self.cut_group = QGroupBox("Cut Path Layer")
+        self.cut_group = QGroupBox("Added Cut Path Specs")
         self.cut_group.setCheckable(True)
         self.cut_group.setChecked(cut_cfg.get("enabled", True))
         cut_layout = QVBoxLayout(self.cut_group)
@@ -785,6 +938,56 @@ class PrepressWindow(QMainWindow):
         row_widget.deleteLater()
         self._update_name_preview()
 
+    def _add_expected_size_row(self, is_first=False):
+        row_widget = QWidget()
+        row_lay = QHBoxLayout(row_widget)
+        row_lay.setContentsMargins(0, 0, 0, 0)
+        row_lay.setSpacing(6)
+
+        if is_first:
+            action_btn = QPushButton("+")
+            action_btn.setFixedSize(24, 24)
+            action_btn.setToolTip("Add another Expected Size (for mixed-size batches)")
+            action_btn.clicked.connect(lambda: self._add_expected_size_row(is_first=False))
+        else:
+            action_btn = QPushButton("-")
+            action_btn.setFixedSize(24, 24)
+            action_btn.setToolTip("Remove this Expected Size row")
+            action_btn.clicked.connect(lambda checked=False, rw=row_widget: self._remove_expected_size_row(rw))
+        row_lay.addWidget(action_btn)
+
+        row_lay.addWidget(QLabel("Expected Size (in):"))
+        w_edit = QLineEdit()
+        w_edit.setFixedWidth(60)
+        w_edit.setPlaceholderText("W")
+        w_edit.setToolTip('Expected finished width in inches (leave blank to disable size check; ±1/32" tolerance)')
+        row_lay.addWidget(w_edit)
+
+        row_lay.addWidget(QLabel("×"))
+        h_edit = QLineEdit()
+        h_edit.setFixedWidth(60)
+        h_edit.setPlaceholderText("H")
+        h_edit.setToolTip('Expected finished height in inches (leave blank to disable size check; ±1/32" tolerance)')
+        row_lay.addWidget(h_edit)
+
+        if is_first:
+            row_lay.addSpacing(12)
+            self.exp_orient_chk = QCheckBox("Allow rotated orientation")
+            self.exp_orient_chk.setChecked(True)
+            self.exp_orient_chk.setToolTip(
+                "When checked, W × H also accepts H × W. Uncheck when flute/grain direction matters."
+            )
+            row_lay.addWidget(self.exp_orient_chk)
+
+        row_lay.addStretch(1)
+        self.expected_size_rows_layout.addWidget(row_widget)
+        self.expected_size_rows.append((row_widget, w_edit, h_edit))
+
+    def _remove_expected_size_row(self, row_widget):
+        self.expected_size_rows = [r for r in self.expected_size_rows if r[0] is not row_widget]
+        self.expected_size_rows_layout.removeWidget(row_widget)
+        row_widget.deleteLater()
+
     def _on_input_changed(self):
         self._update_output_placeholder()
         self._refresh_sample_filename()
@@ -881,6 +1084,47 @@ class PrepressWindow(QMainWindow):
             cfg["remove_crop_marks"] = self.remove_crops_chk.isChecked()
             cfg["dieline_guardrail"] = self.dieline_chk.isChecked()
             cfg.pop("cropbox_matches_trim", None)
+
+            exp_sizes = []
+            for idx_row, (_, w_ed, h_ed) in enumerate(self.expected_size_rows, 1):
+                wt = w_ed.text().strip()
+                ht = h_ed.text().strip()
+                if not wt and not ht:
+                    continue
+                if not wt or not ht:
+                    QMessageBox.warning(
+                        self,
+                        "Incomplete Expected Size",
+                        f"Expected Size row {idx_row} has only one dimension entered.\n\n"
+                        "Please enter both Width and Height, or clear both to disable the size check.",
+                    )
+                    return None
+                try:
+                    wv = float(wt)
+                    hv = float(ht)
+                except ValueError:
+                    QMessageBox.critical(
+                        self,
+                        "Invalid Expected Size",
+                        f"Expected Size row {idx_row} must contain valid numbers (inches).",
+                    )
+                    return None
+                if wv <= 0 or hv <= 0:
+                    QMessageBox.critical(
+                        self,
+                        "Invalid Expected Size",
+                        f"Expected Size row {idx_row} dimensions must be greater than 0.",
+                    )
+                    return None
+                exp_sizes.append([wv, hv])
+
+            cfg["expected_sizes"] = {
+                "sizes": exp_sizes,
+                "allow_rotated": self.exp_orient_chk.isChecked(),
+                "tolerance_inches": float(
+                    self.cfg.get("size_check_tolerance_inches", engine.DEFAULT_SIZE_TOLERANCE_IN)
+                ),
+            }
             cfg["trim_marks"] = {
                 "enabled": self.add_marks_chk.isChecked(),
                 "layer_name": self.cfg.get("trim_marks", {}).get("layer_name", "Marks"),
@@ -928,6 +1172,7 @@ class PrepressWindow(QMainWindow):
         to_save.pop("replace_rules", None)
         to_save.pop("replace_find", None)
         to_save.pop("replace_with", None)
+        to_save.pop("expected_sizes", None)
         engine.save_config(to_save, CONFIG_PATH)
         self.cfg = to_save
         self.log_box.appendPlainText("Saved current settings as defaults to config.json.")
@@ -997,17 +1242,29 @@ class PrepressWindow(QMainWindow):
         self.worker.progress_max.connect(self.progress.setMaximum)
         self.worker.progress_step.connect(self._on_progress_step)
         self.worker.log_line.connect(self.log_box.appendPlainText)
-        self.worker.finished_summary.connect(self._on_finished)
+        self.worker.finished_payload.connect(self._on_finished)
         self.worker.start()
 
     def _on_progress_step(self, val):
         self.progress.setValue(val)
         self.status_lbl.setText(f"Processing {val} / {self.progress.maximum()}...")
 
-    def _on_finished(self, summary):
+    def _on_finished(self, payload):
+        summary = payload.get("summary", "") if isinstance(payload, dict) else str(payload)
         self.status_lbl.setText(summary)
         self.run_btn.setEnabled(True)
         self.dry_btn.setEnabled(True)
+
+        mismatches = payload.get("size_mismatches") if isinstance(payload, dict) else None
+        if mismatches:
+            dlg = SizeMismatchDialog(
+                mismatches,
+                payload.get("expected_sizes") or {},
+                review_path=payload.get("review_path"),
+                dry_run=payload.get("dry_run", False),
+                parent=self,
+            )
+            dlg.exec()
 
 
 def main():

@@ -4,6 +4,7 @@
   "default_output_subfolder": "Edited",
   "include_subfolders": false,
   "bleed_inches": 0.25,
+  "size_check_tolerance_inches": 0.03125,
   "remove_crop_marks": true,
   "trim_marks": {
     "enabled": false,
